@@ -12,7 +12,10 @@ python3 simple_synth.py --top accumulator examples/accumulator.sv -G Width=32 -o
 ```
 
 The default frontend uses `read_slang` when available, including older Yosys
-builds with the Slang plugin. Use `--frontend slang` to require it or
+builds with the Slang plugin. Without it, SimpleSynth converts the sources to
+Verilog-2005 with [sv2v](https://github.com/zachjs/sv2v), which handles
+packages, structs and interfaces, and reads the result with Yosys's own reader.
+Use `--frontend slang` or `--frontend sv2v` to require one, or
 `--frontend builtin` for the subset supported by `read_verilog -sv`. The Slang
 flow ignores assertions during synthesis and preserves hierarchy where possible.
 Use a thin wrapper for IP with type parameters or interfaces that need concrete
@@ -39,6 +42,11 @@ WebAssembly with the Slang frontend built in. It is installed with `pip` into a
 virtual environment in the cache and works wherever Python does. Its first run
 compiles the WebAssembly module, which takes a little while. WebAssembly limits
 it to one thread and 4 GiB of memory, so use a native Yosys for very large designs.
+
+The managed sv2v is the pinned release binary for Linux (x86-64) or macOS,
+whose binary is x86-64 and runs under Rosetta on Apple silicon. Downloads use
+`curl` when it is available, since some Python builds lack CA certificates,
+and every download is checked against a pinned SHA-256.
 
 ## Sources and dependencies
 

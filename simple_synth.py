@@ -3,14 +3,17 @@
 
 import argparse
 from collections import Counter, deque
+import hashlib
 import json
 import os
 from pathlib import Path
+import platform
 import re
 import shlex
 import shutil
 import subprocess
 import sys
+import zipfile
 
 
 # Pinned tools that SimpleSynth installs into its cache when they are not on
@@ -19,6 +22,16 @@ import sys
 # yowasp-yosys is Yosys compiled to WebAssembly, with the Slang frontend built
 # in; one wheel serves every platform that has Python.
 YOWASP_YOSYS = "0.71.0.0.post1285"
+# sv2v release binaries, by platform. The macOS binary is x86_64 (Rosetta on Apple silicon).
+SV2V_VERSION = "v0.0.13"
+SV2V = {
+    ("Darwin", "x86_64"): ("sv2v-macOS.zip",
+                           "44737572fb42e4c8e8851a76c592f69216a6f3c80d9441dc4d55d557a0e8b8f1"),
+    ("Darwin", "arm64"): ("sv2v-macOS.zip",
+                          "44737572fb42e4c8e8851a76c592f69216a6f3c80d9441dc4d55d557a0e8b8f1"),
+    ("Linux", "x86_64"): ("sv2v-Linux.zip",
+                          "552799a1d76cd177b9b4cc63a3e77823a3d2a6eb4ec006569288abeff28e1ff8"),
+}
 
 
 def cache_dir():
@@ -51,6 +64,68 @@ def install_dir(name, build):
         raise
     (path / ".complete").touch()
     return path
+
+
+def fetch(url, sha256, dest):
+    """Download url to dest, checking its SHA-256. Retries, as large downloads get reset."""
+    partial = dest.with_name(dest.name + ".partial")
+    if shutil.which("curl"):
+        # curl uses the system's certificates, which some Python builds lack.
+        run(["curl", "-fsSL", "--retry", "5", "--retry-delay", "2", "--retry-all-errors",
+             "-o", str(partial), url])
+    else:
+        import urllib.request
+        for attempt in range(5):
+            try:
+                with urllib.request.urlopen(url, timeout=60) as response, partial.open("wb") as stream:
+                    shutil.copyfileobj(response, stream)
+                break
+            except OSError:
+                if attempt == 4:
+                    raise
+    digest = hashlib.sha256(partial.read_bytes()).hexdigest()
+    if digest != sha256:
+        partial.unlink()
+        raise ValueError(f"{url} has SHA-256 {digest}, expected {sha256}")
+    partial.rename(dest)
+    return dest
+
+
+def managed_sv2v(install=True):
+    """The pinned sv2v release binary, downloaded into the cache."""
+    name = f"sv2v-{SV2V_VERSION}"
+    path = cache_dir() / name / "sv2v"
+    if path.exists() and (cache_dir() / name / ".complete").exists():
+        return str(path)
+    if not install:
+        return None
+    key = (platform.system(), platform.machine())
+    if key not in SV2V:
+        raise ValueError(f"No sv2v release for {key[0]} {key[1]}. Install sv2v and use --tools system.")
+    asset, sha256 = SV2V[key]
+
+    def build(directory):
+        note(f"downloading sv2v {SV2V_VERSION} into {directory} (first use only)")
+        archive = fetch(f"https://github.com/zachjs/sv2v/releases/download/{SV2V_VERSION}/{asset}",
+                        sha256, directory / asset)
+        with zipfile.ZipFile(archive) as bundle:
+            member = next(n for n in bundle.namelist() if n.rsplit("/", 1)[-1] == "sv2v")
+            path.write_bytes(bundle.read(member))
+        path.chmod(0o755)
+        archive.unlink()
+
+    install_dir(name, build)
+    return str(path)
+
+
+def resolve_sv2v(args, install=True):
+    """Choose sv2v: an explicit --sv2v, then by --tools. None when unavailable."""
+    if args.sv2v:
+        return args.sv2v
+    system = shutil.which("sv2v")
+    if args.tools == "system" or (args.tools == "auto" and system):
+        return system
+    return managed_sv2v(install)
 
 
 def managed_yosys(install=True):
@@ -205,16 +280,41 @@ def sources(args, output):
 
 
 def frontend(args):
+    """Choose the frontend: Slang if Yosys has it, else sv2v, else Yosys's own reader."""
     if args.frontend == "builtin":
         return "builtin", []
-    for plugin in ([], ["-m", "slang"]):
-        probe = subprocess.run([args.yosys, *plugin, "-Q", "-T", "-p", "help read_slang"],
-                               capture_output=True, text=True, errors="replace")
-        if probe.returncode == 0 and "--top" in probe.stdout and "No such command" not in probe.stdout:
-            return "slang", plugin
-    if args.frontend == "slang":
-        raise ValueError("read_slang is unavailable. Install Yosys with the Slang frontend.")
+    if args.frontend in ("auto", "slang"):
+        for plugin in ([], ["-m", "slang"]):
+            probe = subprocess.run([args.yosys, *plugin, "-Q", "-T", "-p", "help read_slang"],
+                                   capture_output=True, text=True, errors="replace")
+            if probe.returncode == 0 and "--top" in probe.stdout and "No such command" not in probe.stdout:
+                return "slang", plugin
+        if args.frontend == "slang":
+            raise ValueError("read_slang is unavailable. Install Yosys with the Slang frontend, "
+                             "or use --tools managed for a Yosys that has it.")
+    try:
+        args.sv2v = resolve_sv2v(args)
+    except (OSError, ValueError) as error:
+        if args.frontend == "sv2v":
+            raise
+        note(f"could not install sv2v: {error}")
+    if args.sv2v:
+        return "sv2v", []
+    if args.frontend == "sv2v":
+        raise ValueError("sv2v is not on PATH. Use --tools managed to install the pinned version.")
+    note("Yosys has no Slang frontend and sv2v is unavailable: using read_verilog -sv")
     return "builtin", []
+
+
+def convert_sv2v(args, files, includes, defines, output):
+    """Convert the sources to Verilog-2005 with sv2v, for Yosys's own reader."""
+    converted = output / "sv2v.v"
+    command = [args.sv2v, f"--top={args.top}", f"--write={converted}"]
+    command.extend(f"--incdir={path}" for path in includes)
+    command.extend(f"--define={define}" for define in defines)
+    command.extend(map(str, files))
+    run(command, cwd=output, log=output / "sv2v.log")
+    return [converted]
 
 
 def synth_script(args, reader, files, includes, defines, output):
@@ -353,7 +453,8 @@ def main():
     parser.add_argument("--bender", metavar="PROJECT", type=Path, help="Directory containing Bender.yml")
     parser.add_argument("-t", "--target", action="append", default=[], help="Bender target, repeatable")
     parser.add_argument("--mode", choices=("generic", "xilinx", "asic"), default="generic")
-    parser.add_argument("--frontend", choices=("auto", "slang", "builtin"), default="auto")
+    parser.add_argument("--frontend", choices=("auto", "slang", "sv2v", "builtin"), default="auto",
+                        help="auto: Slang if Yosys has it, else sv2v, else read_verilog -sv")
     parser.add_argument("--keep-memories", action="store_true", help="Preserve inferred RAM in generic mode")
     parser.add_argument("--family", default="xc7", help="Xilinx family (default: xc7)")
     parser.add_argument("--liberty", type=Path, help="Standard-cell library for ASIC mode")
@@ -363,6 +464,7 @@ def main():
                         help="auto: tools on PATH, else pinned versions installed into the cache; "
                              "system: PATH only; managed: pinned versions only (comparable across machines)")
     parser.add_argument("--yosys", help="Yosys executable (overrides --tools)")
+    parser.add_argument("--sv2v", help="sv2v executable (overrides --tools)")
     parser.add_argument("--sta", default="sta")
     parser.add_argument("--bender-bin", default="bender")
     args = parser.parse_args()
@@ -385,7 +487,7 @@ def main():
         if path and not path.is_file():
             parser.error(f"File does not exist: {path}")
 
-    for tool in ("yosys", "sta", "bender_bin"):
+    for tool in ("yosys", "sv2v", "sta", "bender_bin"):
         executable = getattr(args, tool)
         if executable and "/" in executable:
             setattr(args, tool, str(Path(executable).expanduser().resolve()))
@@ -400,12 +502,19 @@ def main():
         args.yosys_wasm = "wasi" in version.lower()
         reader, plugin = frontend(args)
         script = output / "synth.ys"
-        script.write_text(synth_script(args, reader, files, includes, defines, output))
+        if reader == "sv2v":
+            # sv2v has applied the includes and defines.
+            converted = convert_sv2v(args, files, includes, defines, output)
+            script.write_text(synth_script(args, "builtin", converted, [], [], output))
+        else:
+            script.write_text(synth_script(args, reader, files, includes, defines, output))
         run_yosys(args.yosys, plugin, script, output)
         report = design_metrics(output / "netlist.json", args.top)
         report["inferred_memories"] = design_metrics(output / "memories.json", args.top)["memories"]
         report["inputs"] = {"top": args.top, "mode": args.mode, "frontend": reader, "yosys": version,
                             "yosys_path": args.yosys,
+                            **({"sv2v": run([args.sv2v, "--version"]).strip(), "sv2v_path": args.sv2v}
+                               if reader == "sv2v" else {}),
                             "files": list(map(str, files)), "includes": list(map(str, includes)),
                             "defines": defines, "parameters": args.param}
         if args.mode == "generic":

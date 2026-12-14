@@ -1,4 +1,5 @@
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -32,6 +33,37 @@ class ToolSelectionTest(unittest.TestCase):
             self.assertEqual(simple_synth.resolve_yosys(self.args("auto")), "/cache/yowasp-yosys")
             with self.assertRaises(ValueError):
                 simple_synth.resolve_yosys(self.args("system"))
+
+    def test_frontend_falls_back_to_sv2v_then_builtin(self):
+        args = argparse.Namespace(frontend="auto", yosys="yosys", tools="auto", sv2v=None)
+        no_slang = subprocess.CompletedProcess([], 1, "", "")
+        with mock.patch.object(simple_synth.subprocess, "run", return_value=no_slang), \
+             mock.patch.object(simple_synth, "resolve_sv2v", return_value="/usr/bin/sv2v"):
+            self.assertEqual(simple_synth.frontend(args), ("sv2v", []))
+        with mock.patch.object(simple_synth.subprocess, "run", return_value=no_slang), \
+             mock.patch.object(simple_synth, "resolve_sv2v", return_value=None), \
+             mock.patch.object(simple_synth, "note"):
+            self.assertEqual(simple_synth.frontend(args), ("builtin", []))
+        with mock.patch.object(simple_synth.subprocess, "run", return_value=no_slang), \
+             mock.patch.object(simple_synth, "resolve_sv2v", side_effect=ValueError("offline")), \
+             mock.patch.object(simple_synth, "note"):
+            self.assertEqual(simple_synth.frontend(args), ("builtin", []))
+        with mock.patch.object(simple_synth.subprocess, "run", return_value=no_slang), \
+             mock.patch.object(simple_synth, "resolve_sv2v", return_value=None):
+            args.frontend = "sv2v"
+            with self.assertRaises(ValueError):
+                simple_synth.frontend(args)
+
+    def test_fetch_checks_the_hash(self):
+        with tempfile.TemporaryDirectory() as work:
+            source = Path(work) / "source"
+            source.write_bytes(b"pinned")
+            digest = hashlib.sha256(b"pinned").hexdigest()
+            fetched = simple_synth.fetch(source.as_uri(), digest, Path(work) / "fetched")
+            self.assertEqual(fetched.read_bytes(), b"pinned")
+            with self.assertRaises(ValueError):
+                simple_synth.fetch(source.as_uri(), "0" * 64, Path(work) / "wrong")
+            self.assertEqual(sorted(p.name for p in Path(work).iterdir()), ["fetched", "source"])
 
     def test_interrupted_install_is_redone(self):
         with tempfile.TemporaryDirectory() as cache, \
@@ -121,6 +153,19 @@ endmodule
         self.assertIn(f"yowasp-yosys-{simple_synth.YOWASP_YOSYS}", report["inputs"]["yosys_path"])
         self.assertEqual(report["inputs"]["frontend"], "slang")
         self.assertEqual(report["flip_flop_bits"], 16)
+
+    @unittest.skipUnless(os.environ.get("SIMPLESYNTH_TEST_MANAGED"), "Installing managed tools needs the network")
+    def test_managed_sv2v_reads_packages(self):
+        (self.work / "design.sv").write_text("""
+package widths; localparam int W = 5; typedef struct packed { logic [W-1:0] a; logic b; } pair_t; endpackage
+module top import widths::*; (input logic clk, input pair_t d, output pair_t q);
+  always_ff @(posedge clk) q <= d;
+endmodule
+""")
+        report = self.synth("top", "design.sv", "--tools", "managed", "--yosys", shutil.which("yosys"),
+                            "--frontend", "sv2v")
+        self.assertIn(f"sv2v-{simple_synth.SV2V_VERSION}", report["inputs"]["sv2v_path"])
+        self.assertEqual(report["flip_flop_bits"], 6)
 
     @unittest.skipUnless(os.environ.get("SIMPLESYNTH_TEST_LIBERTY")
                          and os.environ.get("SIMPLESYNTH_TEST_STA"), "OpenSTA and Liberty are optional")
