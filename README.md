@@ -90,9 +90,16 @@ python3 simple_synth.py --top accumulator examples/accumulator.sv \
   --mode xilinx --family xc7 -o reports/xc7
 
 python3 simple_synth.py --top accumulator examples/accumulator.sv \
-  --mode asic --liberty /path/to/typical.lib \
+  --mode asic --liberty nangate45_typ \
   --sdc examples/accumulator.sdc -o reports/asic
 ```
+
+`--liberty` takes a `.lib` file or the name of a library that SimpleSynth
+downloads on first use from OpenSTA's examples, at a pinned commit and
+SHA-256: `sky130hd_tt` (SkyWater 130 nm, the default in ASIC mode),
+`nangate45_typ`, `nangate45_slow` or `nangate45_fast` (the Nangate 45 nm open
+cell library, under Nangate's licence). These suit comparisons, not sign-off:
+their absolute delays and areas belong to those processes.
 
 Every mode inventories inferred memories before mapping, with each memory's
 width, depth, and instance count. In generic mode, use `--keep-memories` to keep

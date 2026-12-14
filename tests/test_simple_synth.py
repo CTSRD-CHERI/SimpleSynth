@@ -65,6 +65,21 @@ class ToolSelectionTest(unittest.TestCase):
                 simple_synth.fetch(source.as_uri(), "0" * 64, Path(work) / "wrong")
             self.assertEqual(sorted(p.name for p in Path(work).iterdir()), ["fetched", "source"])
 
+    def test_liberty_names_and_paths(self):
+        with tempfile.TemporaryDirectory() as work:
+            named = Path(work) / "sky130hd_tt"
+            named.write_text("library (local) {}\n")
+            with mock.patch.object(simple_synth, "managed_liberty", return_value=Path("/cache/x.lib")):
+                self.assertEqual(simple_synth.resolve_liberty("sky130hd_tt"), Path("/cache/x.lib"))
+                cwd = os.getcwd()
+                try:
+                    os.chdir(work)  # a file of that name takes precedence
+                    self.assertEqual(simple_synth.resolve_liberty("sky130hd_tt"), named.resolve())
+                finally:
+                    os.chdir(cwd)
+                with self.assertRaises(ValueError):
+                    simple_synth.resolve_liberty("no_such_library")
+
     def test_interrupted_install_is_redone(self):
         with tempfile.TemporaryDirectory() as cache, \
              mock.patch.dict(os.environ, {"SIMPLESYNTH_CACHE": cache}):
@@ -129,7 +144,8 @@ endmodule
         self.assertEqual(report["xilinx_resources"]["flip_flops"], 16)
         self.assertGreater(report["xilinx_resources"]["lut_cells"], 0)
 
-    @unittest.skipUnless(os.environ.get("SIMPLESYNTH_TEST_LIBERTY"), "Liberty library is optional")
+    @unittest.skipUnless(os.environ.get("SIMPLESYNTH_TEST_LIBERTY") or os.environ.get("SIMPLESYNTH_TEST_MANAGED"),
+                         "Needs a Liberty library, or the network to fetch one")
     def test_asic_total_area_includes_all_instances(self):
         design = self.work / "hierarchy.sv"
         design.write_text("""
@@ -140,7 +156,7 @@ module top(input logic clk, a, b, output logic q, r);
   stage first(clk, a, q), second(clk, b, r);
 endmodule
 """)
-        library = Path(os.environ["SIMPLESYNTH_TEST_LIBERTY"]).resolve()
+        library = os.environ.get("SIMPLESYNTH_TEST_LIBERTY") or simple_synth.DEFAULT_LIBERTY
         child = self.synth("stage", design, "--mode", "asic", "--liberty", library)
         shutil.move(self.work / "synth-out", self.work / "child-report")
         report = self.synth("top", design, "--mode", "asic", "--liberty", library)

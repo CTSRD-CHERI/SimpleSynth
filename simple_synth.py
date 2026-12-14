@@ -3,6 +3,7 @@
 
 import argparse
 from collections import Counter, deque
+import gzip
 import hashlib
 import json
 import os
@@ -22,6 +23,19 @@ import zipfile
 # yowasp-yosys is Yosys compiled to WebAssembly, with the Slang frontend built
 # in; one wheel serves every platform that has Python.
 YOWASP_YOSYS = "0.71.0.0.post1285"
+# Liberty libraries that --liberty accepts by name, from OpenSTA's examples.
+# sky130hd (Apache-2.0) is the default; the Nangate45 files carry Nangate's
+# own licence notice, so they are fetched rather than redistributed here.
+# (OpenSTA's asap7_small libraries are too small a subset for ABC to map to.)
+LIBERTY_SOURCE = ("https://raw.githubusercontent.com/parallaxsw/OpenSTA/"
+                  "99c460bc9382c877ee910987abdd2036d0578e95/examples/{}.lib.gz")
+LIBERTY = {
+    "sky130hd_tt": "210e56be3a3a0907b5241a34d277f664cf4b4d91dcb49a27ff813df4406a5889",
+    "nangate45_typ": "7ee6c11d0c8964f9971ba28b879a6cad28e178f86911adda71ac0672ce00f7ef",
+    "nangate45_slow": "6bb0afb42df14944031c1aa10c49595f41726e867f69e39a411f563c2ae002ec",
+    "nangate45_fast": "d93c6758c7ed42b90b010ed1ac12754477e67ed790db87fd1756e8ab6fe318c1",
+}
+DEFAULT_LIBERTY = "sky130hd_tt"
 # sv2v release binaries, by platform. The macOS binary is x86_64 (Rosetta on Apple silicon).
 SV2V_VERSION = "v0.0.13"
 SV2V = {
@@ -126,6 +140,37 @@ def resolve_sv2v(args, install=True):
     if args.tools == "system" or (args.tools == "auto" and system):
         return system
     return managed_sv2v(install)
+
+
+def managed_liberty(name, install=True):
+    """A named Liberty library, downloaded into the cache and decompressed."""
+    sha256 = LIBERTY[name]
+    directory = f"liberty-{name}-{sha256[:12]}"
+    path = cache_dir() / directory / f"{name}.lib"
+    if path.exists() and (cache_dir() / directory / ".complete").exists():
+        return path
+    if not install:
+        return None
+
+    def build(target):
+        note(f"downloading the {name} Liberty library into {target} (first use only)")
+        archive = fetch(LIBERTY_SOURCE.format(name), sha256, target / f"{name}.lib.gz")
+        with gzip.open(archive) as stream:
+            path.write_bytes(stream.read())
+        archive.unlink()
+
+    install_dir(directory, build)
+    return path
+
+
+def resolve_liberty(value):
+    """A Liberty path, or a library name from LIBERTY. A file of that name takes precedence."""
+    path = Path(value).expanduser()
+    if path.is_file():
+        return path.resolve()
+    if value in LIBERTY:
+        return managed_liberty(value)
+    raise ValueError(f"--liberty {value!r} is neither a file nor one of: {', '.join(LIBERTY)}")
 
 
 def managed_yosys(install=True):
@@ -457,7 +502,8 @@ def main():
                         help="auto: Slang if Yosys has it, else sv2v, else read_verilog -sv")
     parser.add_argument("--keep-memories", action="store_true", help="Preserve inferred RAM in generic mode")
     parser.add_argument("--family", default="xc7", help="Xilinx family (default: xc7)")
-    parser.add_argument("--liberty", type=Path, help="Standard-cell library for ASIC mode")
+    parser.add_argument("--liberty", help="Standard-cell library for ASIC mode: a .lib file or one of "
+                                          f"{', '.join(LIBERTY)} (default {DEFAULT_LIBERTY})")
     parser.add_argument("--sdc", type=Path, help="Run OpenSTA on the ASIC netlist with these constraints")
     parser.add_argument("-o", "--out-dir", type=Path, default=Path("synth-out"), help="New or empty directory")
     parser.add_argument("--tools", choices=("auto", "system", "managed"), default="auto",
@@ -472,8 +518,11 @@ def main():
         parser.error("--top must be a plain SystemVerilog identifier")
     if not re.fullmatch(r"[a-zA-Z0-9]+", args.family):
         parser.error("--family must be a Yosys Xilinx family name")
-    if (args.mode == "asic") != bool(args.liberty):
-        parser.error("ASIC mode requires --liberty, which is only used in ASIC mode")
+    if args.liberty and args.mode != "asic":
+        parser.error("--liberty is only used in ASIC mode")
+    if args.mode == "asic" and not args.liberty:
+        args.liberty = DEFAULT_LIBERTY
+    liberty_name = args.liberty if args.liberty in LIBERTY else None
     if args.sdc and args.mode != "asic":
         parser.error("--sdc requires ASIC mode")
     if args.keep_memories and args.mode != "generic":
@@ -483,9 +532,8 @@ def main():
             parser.error(f"Invalid parameter override: {assignment!r}")
     if args.target and not args.bender:
         parser.error("--target requires --bender")
-    for path in (args.liberty, args.sdc):
-        if path and not path.is_file():
-            parser.error(f"File does not exist: {path}")
+    if args.sdc and not args.sdc.is_file():
+        parser.error(f"File does not exist: {args.sdc}")
 
     for tool in ("yosys", "sv2v", "sta", "bender_bin"):
         executable = getattr(args, tool)
@@ -496,6 +544,8 @@ def main():
         output.mkdir(parents=True, exist_ok=True)
         if any(output.iterdir()):
             raise ValueError(f"Output directory is not empty: {output}")
+        if args.liberty:
+            args.liberty = resolve_liberty(args.liberty)
         files, includes, defines = sources(args, output)
         args.yosys = resolve_yosys(args)
         version = run([args.yosys, "-V"]).strip()
@@ -537,7 +587,9 @@ def main():
                                              if re.match(r"RAM\d", cell)),
             }
         if args.liberty:
-            report["inputs"]["liberty"] = str(args.liberty.resolve())
+            report["inputs"]["liberty"] = str(args.liberty)
+            if liberty_name:
+                report["inputs"]["liberty_name"] = liberty_name
             area = (output / "area.txt").read_text()
             match = re.search(r"Chip area for top module .*?:\s*([\d.eE+-]+)", area)
             if not match:
