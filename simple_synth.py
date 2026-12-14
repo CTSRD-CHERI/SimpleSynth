@@ -51,6 +51,21 @@ def run(command, cwd=None, log=None, stdout_only=False):
     return result.stdout
 
 
+def run_yosys(yosys, plugin, script, output):
+    """Run a Yosys script, with Yosys writing its own log (yosys.log).
+
+    Yosys builds such as YoWASP stop forwarding stdout after the first ABC
+    call, so the transcript is taken from Yosys's -l log rather than stdout.
+    """
+    log = output / "yosys.log"
+    result = subprocess.run([yosys, *plugin, "-Q", "-T", "-l", log.name, "-s", script.name], cwd=output,
+                            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, errors="replace")
+    if result.returncode:
+        transcript = log.read_text(errors="replace") if log.exists() else ""
+        details = "\n".join((transcript + result.stderr).splitlines()[-12:])
+        raise ValueError(f"{yosys} exited with status {result.returncode}\n{details}\nFull log: {log}")
+
+
 def read_file_list(contents, directory, active=()):
     """Read an ordered Verilog list with +incdir+, +define+, -I, -D and -f."""
     files, includes, defines = [], [], []
@@ -132,8 +147,10 @@ def synth_script(args, reader, files, includes, defines, output):
         flags = [f"-I {yosys_arg(path)}" for path in includes]
         flags.extend(f"-D {yosys_arg(define)}" for define in defines)
         flags.extend(f"-G {yosys_arg(param)}" for param in args.param)
+        # A WebAssembly Yosys (YoWASP) cannot start threads.
+        threads = ["--threads 1"] if args.yosys_wasm else []
         (output / "inputs.f").write_text("\n".join([
-            f"--top {top}", "--best-effort-hierarchy", "--ignore-assertions", *flags,
+            f"--top {top}", "--best-effort-hierarchy", "--ignore-assertions", *threads, *flags,
             *(yosys_arg(path) for path in files),
         ]) + "\n")
         read = "read_slang -F inputs.f"
@@ -299,11 +316,12 @@ def main():
         if any(output.iterdir()):
             raise ValueError(f"Output directory is not empty: {output}")
         files, includes, defines = sources(args, output)
+        version = run([args.yosys, "-V"]).strip()
+        args.yosys_wasm = "wasi" in version.lower()
         reader, plugin = frontend(args)
         script = output / "synth.ys"
         script.write_text(synth_script(args, reader, files, includes, defines, output))
-        version = run([args.yosys, "-V"]).strip()
-        run([args.yosys, *plugin, "-Q", "-T", "-s", script.name], cwd=output, log=output / "yosys.log")
+        run_yosys(args.yosys, plugin, script, output)
         report = design_metrics(output / "netlist.json", args.top)
         report["inferred_memories"] = design_metrics(output / "memories.json", args.top)["memories"]
         report["inputs"] = {"top": args.top, "mode": args.mode, "frontend": reader, "yosys": version,
