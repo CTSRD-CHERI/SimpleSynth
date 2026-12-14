@@ -80,6 +80,16 @@ class ToolSelectionTest(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     simple_synth.resolve_liberty("no_such_library")
 
+    def test_doctor_installs_nothing(self):
+        with tempfile.TemporaryDirectory() as cache:
+            result = subprocess.run(
+                [sys.executable, str(ROOT / "simple_synth.py"), "--doctor", "--tools", "managed"],
+                capture_output=True, text=True, env={**os.environ, "SIMPLESYNTH_CACHE": cache})
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn(f"uses managed yowasp-yosys {simple_synth.YOWASP_YOSYS}, installed on first use",
+                          result.stdout)
+            self.assertEqual(list(Path(cache).iterdir()), [])
+
     def test_interrupted_install_is_redone(self):
         with tempfile.TemporaryDirectory() as cache, \
              mock.patch.dict(os.environ, {"SIMPLESYNTH_CACHE": cache}):

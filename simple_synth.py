@@ -324,16 +324,24 @@ def sources(args, output):
     return [p.resolve() for p in files], list(dict.fromkeys(p.resolve() for p in includes)), defines
 
 
+def slang_plugin(yosys):
+    """The Yosys arguments that load the Slang frontend, or None if it has none."""
+    for plugin in ([], ["-m", "slang"]):
+        probe = subprocess.run([yosys, *plugin, "-Q", "-T", "-p", "help read_slang"],
+                               capture_output=True, text=True, errors="replace")
+        if probe.returncode == 0 and "--top" in probe.stdout and "No such command" not in probe.stdout:
+            return plugin
+    return None
+
+
 def frontend(args):
     """Choose the frontend: Slang if Yosys has it, else sv2v, else Yosys's own reader."""
     if args.frontend == "builtin":
         return "builtin", []
     if args.frontend in ("auto", "slang"):
-        for plugin in ([], ["-m", "slang"]):
-            probe = subprocess.run([args.yosys, *plugin, "-Q", "-T", "-p", "help read_slang"],
-                                   capture_output=True, text=True, errors="replace")
-            if probe.returncode == 0 and "--top" in probe.stdout and "No such command" not in probe.stdout:
-                return "slang", plugin
+        plugin = slang_plugin(args.yosys)
+        if plugin is not None:
+            return "slang", plugin
         if args.frontend == "slang":
             raise ValueError("read_slang is unavailable. Install Yosys with the Slang frontend, "
                              "or use --tools managed for a Yosys that has it.")
@@ -486,10 +494,82 @@ def time_design(args, output):
     return metrics
 
 
+def tool_version(executable, flag):
+    try:
+        result = subprocess.run([executable, flag], capture_output=True, text=True, errors="replace", timeout=300)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        return f"does not run: {error}"
+    lines = (result.stdout or result.stderr).strip().splitlines()
+    return lines[0] if lines else f"exited with status {result.returncode}"
+
+
+def doctor(args):
+    """Report the tools each mode would use, and how to get any that are missing. Installs nothing."""
+    lines = [f"SimpleSynth tools (--tools {args.tools}; cache {cache_dir()})"]
+
+    def row(name, text):
+        lines.append(f"  {name:<8} {text}")
+
+    def describe(name, explicit, system, managed, pinned, flag):
+        if explicit:
+            row(name, f"{explicit} (--{name}): {tool_version(explicit, flag)}")
+        elif system:
+            row(name, f"{system}: {tool_version(system, flag)}")
+        else:
+            row(name, "not on PATH")
+        if not explicit and args.tools != "system":
+            row("", f"managed {pinned}: " + ("installed" if managed else "not installed; installed on first use"))
+        use_managed = not explicit and (args.tools == "managed" or (args.tools == "auto" and not system))
+        chosen = explicit or (managed if use_managed else system)
+        if chosen:
+            row("", f"-> uses {chosen}")
+        elif use_managed:
+            row("", f"-> uses managed {pinned}, installed on first use")
+        else:
+            row("", "-> none available")
+        return chosen or ("pending" if use_managed else None)
+
+    yosys = describe("yosys", args.yosys, shutil.which("yosys"), managed_yosys(install=False),
+                     f"yowasp-yosys {YOWASP_YOSYS}", "-V")
+    sv2v = describe("sv2v", args.sv2v, shutil.which("sv2v"), managed_sv2v(install=False),
+                    f"sv2v {SV2V_VERSION}", "--version")
+    fetched = [name for name in LIBERTY if managed_liberty(name, install=False)]
+    pending = [name for name in LIBERTY if name not in fetched]
+    row("liberty", f"downloaded: {', '.join(fetched) or 'none'}"
+                   + (f"; fetched on first use: {', '.join(pending)}" if pending else ""))
+    sta = shutil.which(args.sta)
+    row("sta", f"{sta}: {tool_version(sta, '-version')}" if sta else
+               "not found: needed only for --sdc (timing). Build OpenSTA, then pass --sta PATH")
+    bender = shutil.which(args.bender_bin)
+    row("bender", bender or "not found: needed only for --bender")
+
+    if yosys and yosys != "pending":
+        reader = ("slang" if slang_plugin(yosys) is not None
+                  else "sv2v" if sv2v or args.tools != "system" else "builtin")
+        lines.append(f"Frontend with these tools (--frontend auto): {reader}")
+    elif yosys:
+        lines.append("Frontend with these tools (--frontend auto): slang, once the managed Yosys is installed")
+    else:
+        lines.append("No Yosys: install one, or use --tools auto or managed to install the pinned version.")
+    print("\n".join(lines))
+
+
+def setup(args):
+    """Install the managed tools now, rather than on first use."""
+    for item in args.setup or ("yosys", "sv2v", "liberty"):
+        if item == "yosys":
+            path = managed_yosys()
+        elif item == "sv2v":
+            path = managed_sv2v()
+        else:
+            path = managed_liberty(DEFAULT_LIBERTY)
+        print(f"{item}: {path}")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("files", metavar="SOURCE", nargs="*", type=Path)
-    parser.add_argument("--top", required=True, help="Elaborated top module")
+    parser.add_argument("--top", help="Elaborated top module (required to synthesize)")
     parser.add_argument("-f", "--file-list", type=Path, action="append", default=[])
     parser.add_argument("-I", "--include", type=Path, action="append", default=[])
     parser.add_argument("-D", "--define", action="append", default=[])
@@ -513,7 +593,19 @@ def main():
     parser.add_argument("--sv2v", help="sv2v executable (overrides --tools)")
     parser.add_argument("--sta", default="sta")
     parser.add_argument("--bender-bin", default="bender")
+    parser.add_argument("--doctor", action="store_true",
+                        help="Report the tools SimpleSynth would use and what is missing, then exit")
+    parser.add_argument("--setup", nargs="*", choices=("yosys", "sv2v", "liberty"),
+                        help="Install the managed tools now (default: all of them), then exit")
     args = parser.parse_args()
+    if args.doctor or args.setup is not None:
+        try:
+            doctor(args) if args.doctor else setup(args)
+        except (OSError, ValueError) as error:
+            parser.exit(1, f"simple-synth: {error}\n")
+        return
+    if not args.top:
+        parser.error("--top is required")
     if not re.fullmatch(r"[a-zA-Z_][a-zA-Z0-9_$]*", args.top):
         parser.error("--top must be a plain SystemVerilog identifier")
     if not re.fullmatch(r"[a-zA-Z0-9]+", args.family):

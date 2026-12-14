@@ -37,6 +37,17 @@ versions, so that reports from different machines are comparable. Area and
 especially logic depth change between Yosys versions, so compare reports made
 with the same tools: `report.json` records which Yosys ran and where from.
 
+`--doctor` reports the tools SimpleSynth would use, where each comes from, the
+frontend it would choose and what is missing, without installing anything.
+`--setup` installs the managed tools now rather than on first use, for example
+before working offline or in a CI image (`--setup yosys sv2v liberty`, or a
+subset).
+
+```sh
+python3 simple_synth.py --doctor
+python3 simple_synth.py --setup
+```
+
 The managed Yosys is [YoWASP](https://yowasp.org)'s build, Yosys compiled to
 WebAssembly with the Slang frontend built in. It is installed with `pip` into a
 virtual environment in the cache and works wherever Python does. Its first run
