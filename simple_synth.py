@@ -4,11 +4,87 @@
 import argparse
 from collections import Counter, deque
 import json
+import os
 from pathlib import Path
 import re
 import shlex
+import shutil
 import subprocess
 import sys
+
+
+# Pinned tools that SimpleSynth installs into its cache when they are not on
+# PATH (or always, with --tools managed). Area and depth are only comparable
+# between runs that used the same tools, so these change by deliberate update.
+# yowasp-yosys is Yosys compiled to WebAssembly, with the Slang frontend built
+# in; one wheel serves every platform that has Python.
+YOWASP_YOSYS = "0.71.0.0.post1285"
+
+
+def cache_dir():
+    if os.environ.get("SIMPLESYNTH_CACHE"):
+        return Path(os.environ["SIMPLESYNTH_CACHE"]).expanduser()
+    return Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "simplesynth"
+
+
+def note(message):
+    print(f"simple-synth: {message}", file=sys.stderr, flush=True)
+
+
+def install_dir(name, build):
+    """Return a cache directory for name, populating it with build(path) first if needed.
+
+    A directory is complete once its .complete marker exists, so an interrupted
+    installation is discarded and redone. Builds happen in place because some
+    (virtual environments) record their own path.
+    """
+    path = cache_dir() / name
+    if (path / ".complete").exists():
+        return path
+    if path.exists():
+        shutil.rmtree(path)
+    path.mkdir(parents=True)
+    try:
+        build(path)
+    except BaseException:
+        shutil.rmtree(path, ignore_errors=True)
+        raise
+    (path / ".complete").touch()
+    return path
+
+
+def managed_yosys(install=True):
+    """The pinned YoWASP Yosys, installed into a virtual environment in the cache."""
+    name = f"yowasp-yosys-{YOWASP_YOSYS}"
+    path = cache_dir() / name / "venv" / "bin" / "yowasp-yosys"
+    if path.exists() and (cache_dir() / name / ".complete").exists():
+        return str(path)
+    if not install:
+        return None
+
+    def build(directory):
+        note(f"installing yowasp-yosys {YOWASP_YOSYS} into {directory} (first use only)")
+        run([sys.executable, "-m", "venv", str(directory / "venv")], log=directory / "venv.log")
+        run([str(directory / "venv" / "bin" / "python"), "-m", "pip", "install", "--quiet",
+             "--disable-pip-version-check", f"yowasp-yosys=={YOWASP_YOSYS}"], log=directory / "pip.log")
+        # The first run compiles the WebAssembly module, which takes a while.
+        note("preparing yowasp-yosys (first use only)")
+        run([str(path), "-V"])
+
+    install_dir(name, build)
+    return str(path)
+
+
+def resolve_yosys(args):
+    """Choose the Yosys executable: an explicit --yosys, then by --tools."""
+    if args.yosys:
+        return args.yosys
+    system = shutil.which("yosys")
+    if args.tools == "system" or (args.tools == "auto" and system):
+        if not system:
+            raise ValueError("yosys is not on PATH. Use --tools managed to install the pinned version.")
+        return system
+    return managed_yosys()
 
 
 def yosys_arg(value):
@@ -283,7 +359,10 @@ def main():
     parser.add_argument("--liberty", type=Path, help="Standard-cell library for ASIC mode")
     parser.add_argument("--sdc", type=Path, help="Run OpenSTA on the ASIC netlist with these constraints")
     parser.add_argument("-o", "--out-dir", type=Path, default=Path("synth-out"), help="New or empty directory")
-    parser.add_argument("--yosys", default="yosys")
+    parser.add_argument("--tools", choices=("auto", "system", "managed"), default="auto",
+                        help="auto: tools on PATH, else pinned versions installed into the cache; "
+                             "system: PATH only; managed: pinned versions only (comparable across machines)")
+    parser.add_argument("--yosys", help="Yosys executable (overrides --tools)")
     parser.add_argument("--sta", default="sta")
     parser.add_argument("--bender-bin", default="bender")
     args = parser.parse_args()
@@ -308,7 +387,7 @@ def main():
 
     for tool in ("yosys", "sta", "bender_bin"):
         executable = getattr(args, tool)
-        if "/" in executable:
+        if executable and "/" in executable:
             setattr(args, tool, str(Path(executable).expanduser().resolve()))
     try:
         output = args.out_dir.resolve()
@@ -316,6 +395,7 @@ def main():
         if any(output.iterdir()):
             raise ValueError(f"Output directory is not empty: {output}")
         files, includes, defines = sources(args, output)
+        args.yosys = resolve_yosys(args)
         version = run([args.yosys, "-V"]).strip()
         args.yosys_wasm = "wasi" in version.lower()
         reader, plugin = frontend(args)
@@ -325,6 +405,7 @@ def main():
         report = design_metrics(output / "netlist.json", args.top)
         report["inferred_memories"] = design_metrics(output / "memories.json", args.top)["memories"]
         report["inputs"] = {"top": args.top, "mode": args.mode, "frontend": reader, "yosys": version,
+                            "yosys_path": args.yosys,
                             "files": list(map(str, files)), "includes": list(map(str, includes)),
                             "defines": defines, "parameters": args.param}
         if args.mode == "generic":

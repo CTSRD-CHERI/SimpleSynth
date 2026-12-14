@@ -1,3 +1,4 @@
+import argparse
 import json
 import os
 from pathlib import Path
@@ -6,9 +7,44 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+import simple_synth  # noqa: E402
+
+
+class ToolSelectionTest(unittest.TestCase):
+    def args(self, tools, yosys=None):
+        return argparse.Namespace(tools=tools, yosys=yosys)
+
+    def test_explicit_yosys_wins(self):
+        self.assertEqual(simple_synth.resolve_yosys(self.args("managed", "/opt/yosys")), "/opt/yosys")
+
+    def test_auto_prefers_path_then_managed(self):
+        with mock.patch.object(simple_synth.shutil, "which", return_value="/usr/bin/yosys"), \
+             mock.patch.object(simple_synth, "managed_yosys", return_value="/cache/yowasp-yosys"):
+            self.assertEqual(simple_synth.resolve_yosys(self.args("auto")), "/usr/bin/yosys")
+            self.assertEqual(simple_synth.resolve_yosys(self.args("managed")), "/cache/yowasp-yosys")
+        with mock.patch.object(simple_synth.shutil, "which", return_value=None), \
+             mock.patch.object(simple_synth, "managed_yosys", return_value="/cache/yowasp-yosys"):
+            self.assertEqual(simple_synth.resolve_yosys(self.args("auto")), "/cache/yowasp-yosys")
+            with self.assertRaises(ValueError):
+                simple_synth.resolve_yosys(self.args("system"))
+
+    def test_interrupted_install_is_redone(self):
+        with tempfile.TemporaryDirectory() as cache, \
+             mock.patch.dict(os.environ, {"SIMPLESYNTH_CACHE": cache}):
+            def fail(path):
+                (path / "partial").touch()
+                raise ValueError("download failed")
+            with self.assertRaises(ValueError):
+                simple_synth.install_dir("tool", fail)
+            self.assertFalse((Path(cache) / "tool").exists())
+            built = simple_synth.install_dir("tool", lambda path: (path / "bin").touch())
+            self.assertTrue((built / "bin").exists() and (built / ".complete").exists())
+            simple_synth.install_dir("tool", lambda path: self.fail("rebuilt a complete install"))
 
 
 @unittest.skipUnless(shutil.which("yosys"), "Yosys is required")
@@ -79,6 +115,12 @@ endmodule
         self.assertGreater(child["cell_area"], 0)
         self.assertAlmostEqual(report["cell_area"], 2 * child["cell_area"], places=5)
 
+    @unittest.skipUnless(os.environ.get("SIMPLESYNTH_TEST_MANAGED"), "Installing managed tools needs the network")
+    def test_managed_yosys(self):
+        report = self.synth("accumulator", ROOT / "examples" / "accumulator.sv", "--tools", "managed")
+        self.assertIn(f"yowasp-yosys-{simple_synth.YOWASP_YOSYS}", report["inputs"]["yosys_path"])
+        self.assertEqual(report["inputs"]["frontend"], "slang")
+        self.assertEqual(report["flip_flop_bits"], 16)
 
     @unittest.skipUnless(os.environ.get("SIMPLESYNTH_TEST_LIBERTY")
                          and os.environ.get("SIMPLESYNTH_TEST_STA"), "OpenSTA and Liberty are optional")

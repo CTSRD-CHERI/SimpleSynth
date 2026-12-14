@@ -24,6 +24,22 @@ per-instance cell totals in `report.json`. It also writes the generated Yosys
 script, logs and JSON and Verilog netlists. Instance totals include descendants,
 so nested rows overlap. Use `--yosys /path/to/yosys` to select a particular build.
 
+## Tools
+
+SimpleSynth needs no tools installed beforehand. With the default `--tools auto`
+it uses the tools on `PATH` and installs pinned versions of anything missing
+into its cache, `~/.cache/simplesynth` (or `$SIMPLESYNTH_CACHE`), on first use.
+`--tools system` uses only `PATH`; `--tools managed` uses only the pinned
+versions, so that reports from different machines are comparable. Area and
+especially logic depth change between Yosys versions, so compare reports made
+with the same tools: `report.json` records which Yosys ran and where from.
+
+The managed Yosys is [YoWASP](https://yowasp.org)'s build, Yosys compiled to
+WebAssembly with the Slang frontend built in. It is installed with `pip` into a
+virtual environment in the cache and works wherever Python does. Its first run
+compiles the WebAssembly module, which takes a little while. WebAssembly limits
+it to one thread and 4 GiB of memory, so use a native Yosys for very large designs.
+
 ## Sources and dependencies
 
 Pass source files in compilation order, or use a file list. Relative paths in a
@@ -87,6 +103,8 @@ memory treatment.
 
 ```sh
 python3 -m unittest discover -s tests -v
+# Also install and test the managed tools (needs the network), and OpenSTA:
+SIMPLESYNTH_TEST_MANAGED=1 \
 SIMPLESYNTH_TEST_LIBERTY=/path/to/typical.lib \
 SIMPLESYNTH_TEST_STA=/path/to/sta \
   python3 -m unittest discover -s tests -v
