@@ -14,6 +14,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tarfile
 import zipfile
 
 
@@ -36,6 +37,26 @@ LIBERTY = {
     "nangate45_fast": "d93c6758c7ed42b90b010ed1ac12754477e67ed790db87fd1756e8ab6fe318c1",
 }
 DEFAULT_LIBERTY = "sky130hd_tt"
+# OpenSTA has no binary releases, so it is built from source with the tools it
+# needs, all pinned here, into the cache: a C/C++ compiler, make and CMake are
+# the only prerequisites.
+OPENSTA = "99c460bc9382c877ee910987abdd2036d0578e95"
+OPENSTA_SOURCES = {
+    "opensta": (f"https://github.com/parallaxsw/OpenSTA/archive/{OPENSTA}.tar.gz",
+                "85d1cc6faf9cac8eff7122631d403eeb6b56ba818760ccbb7eeb9a720da01dcb"),
+    "bison": ("https://ftp.gnu.org/gnu/bison/bison-3.8.2.tar.xz",
+              "9bba0214ccf7f1079c5d59210045227bcf619519840ebfa80cd3849cff5a5bf2"),
+    "flex": ("https://github.com/westes/flex/releases/download/v2.6.4/flex-2.6.4.tar.gz",
+             "e87aae032bf07c26f85ac0ed3250998c37621d95f8bd748b31f15b33c45ee995"),
+    "swig": ("https://downloads.sourceforge.net/project/swig/swig/swig-4.3.1/swig-4.3.1.tar.gz",
+             "44fc829f70f1e17d635a2b4d69acab38896699ecc24aa023e516e0eabbec61b8"),
+    "tcl": ("https://downloads.sourceforge.net/project/tcl/Tcl/8.6.16/tcl8.6.16-src.tar.gz",
+            "91cb8fa61771c63c262efb553059b7c7ad6757afa5857af6265e4b0bdc2a14a5"),
+    "cudd": ("https://github.com/ivmai/cudd/archive/refs/tags/cudd-3.0.0.tar.gz",
+             "5fe145041c594689e6e7cf4cd623d5f2b7c36261708be8c9a72aed72cf67acce"),
+    "eigen": ("https://gitlab.com/libeigen/eigen/-/archive/3.4.0/eigen-3.4.0.tar.gz",
+              "8586084f71f9bde545ee7fa6d00288b264a2b7ac3607b974e54d13e7162c1c72"),
+}
 # sv2v release binaries, by platform. The macOS binary is x86_64 (Rosetta on Apple silicon).
 SV2V_VERSION = "v0.0.13"
 SV2V = {
@@ -171,6 +192,97 @@ def resolve_liberty(value):
     if value in LIBERTY:
         return managed_liberty(value)
     raise ValueError(f"--liberty {value!r} is neither a file nor one of: {', '.join(LIBERTY)}")
+
+
+def build_prerequisites():
+    """The tools that building OpenSTA needs from the system, with those missing."""
+    compilers = [shutil.which(c) for c in ("cc", "c++", "make", "cmake")]
+    return [name for name, path in zip(("cc", "c++", "make", "cmake"), compilers) if not path]
+
+
+def managed_sta(install=True):
+    """The pinned OpenSTA, built from source into the cache on first use (a few minutes)."""
+    name = f"opensta-{OPENSTA[:12]}"
+    path = cache_dir() / name / "prefix" / "bin" / "sta"
+    if path.exists() and (cache_dir() / name / ".complete").exists():
+        return str(path)
+    if not install:
+        return None
+    missing = build_prerequisites()
+    if missing:
+        raise ValueError(f"Building OpenSTA needs {', '.join(missing)}. Install them, or pass --sta PATH.")
+
+    def build(directory):
+        prefix, sources = directory / "prefix", directory / "src"
+        sources.mkdir()
+        jobs = str(os.cpu_count() or 2)
+        env = {**os.environ, "PATH": f"{prefix / 'bin'}{os.pathsep}{os.environ.get('PATH', '')}"}
+        note(f"building OpenSTA and the tools it needs into {directory} (first use only, a few minutes)")
+
+        def unpack(package):
+            url, sha256 = OPENSTA_SOURCES[package]
+            archive = fetch(url, sha256, sources / url.rsplit("/", 1)[-1])
+            with tarfile.open(archive) as bundle:
+                top = bundle.getnames()[0].split("/")[0]
+                if sys.version_info >= (3, 12):
+                    bundle.extractall(sources, filter="data")
+                else:
+                    bundle.extractall(sources)
+            archive.unlink()
+            return sources / top
+
+        def step(package, command, cwd):
+            log = directory / f"build-{package}.log"
+            with log.open("a") as stream:
+                result = subprocess.run(command, cwd=cwd, env=env, stdout=stream, stderr=subprocess.STDOUT)
+            if result.returncode:
+                with log.open(errors="replace") as stream:
+                    details = "".join(deque(stream, maxlen=12)).rstrip()
+                raise ValueError(f"Building {package} failed\n{details}\nFull log: {log}")
+
+        def autotools(package, *options, subdirectory="."):
+            source = unpack(package) / subdirectory
+            note(f"building {package}")
+            step(package, ["./configure", f"--prefix={prefix}", *options], source)
+            step(package, ["make", f"-j{jobs}"], source)
+            step(package, ["make", "install"], source)
+
+        autotools("bison")
+        autotools("flex", "--disable-nls")
+        autotools("swig", "--without-pcre")
+        autotools("tcl", subdirectory="unix")
+        autotools("cudd")
+        eigen = unpack("eigen")
+        step("eigen", ["cmake", "-S", ".", "-B", "build", f"-DCMAKE_INSTALL_PREFIX={prefix}",
+                       "-DBUILD_TESTING=OFF"], eigen)
+        step("eigen", ["cmake", "--install", "build"], eigen)
+        opensta = unpack("opensta")
+        tcl = next((prefix / "lib").glob("libtcl8.6.*"))
+        note("building OpenSTA")
+        step("opensta", ["cmake", "-S", ".", "-B", "build", "-DCMAKE_BUILD_TYPE=Release",
+                         f"-DCMAKE_PREFIX_PATH={prefix}", f"-DCUDD_DIR={prefix}",
+                         f"-DTCL_LIBRARY={tcl}", f"-DTCL_HEADER={prefix / 'include' / 'tcl.h'}",
+                         f"-DBISON_EXECUTABLE={prefix / 'bin' / 'bison'}",
+                         f"-DFLEX_EXECUTABLE={prefix / 'bin' / 'flex'}", f"-DFLEX_INCLUDE_DIR={prefix / 'include'}",
+                         f"-DSWIG_EXECUTABLE={prefix / 'bin' / 'swig'}"], opensta)
+        step("opensta", ["cmake", "--build", "build", f"-j{jobs}"], opensta)
+        shutil.copy2(opensta / "build" / "sta", path)
+        shutil.rmtree(sources)
+
+    install_dir(name, build)
+    return str(path)
+
+
+def resolve_sta(args):
+    """Choose OpenSTA: an explicit --sta, then by --tools."""
+    if args.sta:
+        return args.sta
+    system = shutil.which("sta")
+    if args.tools == "system" or (args.tools == "auto" and system):
+        if not system:
+            raise ValueError("OpenSTA (sta) is not on PATH. Use --tools managed to build the pinned version.")
+        return system
+    return managed_sta()
 
 
 def managed_yosys(install=True):
@@ -483,7 +595,7 @@ def time_design(args, output):
     if re.search(r"^Error:", log, re.MULTILINE):
         raise ValueError(f"OpenSTA reported errors. See {output / 'timing.txt'}")
     metrics = {"report": "timing.txt", "constraints": str(args.sdc.resolve()),
-               "opensta": run([args.sta, "-version"]).strip()}
+               "opensta": run([args.sta, "-version"]).strip(), "opensta_path": args.sta}
     units = re.search(r"^\s*time\s+(\S+)", log, re.MULTILINE)
     if units:
         metrics["time_unit"] = units[1]
@@ -537,9 +649,12 @@ def doctor(args):
     pending = [name for name in LIBERTY if name not in fetched]
     row("liberty", f"downloaded: {', '.join(fetched) or 'none'}"
                    + (f"; fetched on first use: {', '.join(pending)}" if pending else ""))
-    sta = shutil.which(args.sta)
-    row("sta", f"{sta}: {tool_version(sta, '-version')}" if sta else
-               "not found: needed only for --sdc (timing). Build OpenSTA, then pass --sta PATH")
+    sta = describe("sta", args.sta, shutil.which("sta"), managed_sta(install=False),
+                   f"OpenSTA {OPENSTA[:12]}", "-version")
+    if sta == "pending":
+        missing = build_prerequisites()
+        row("", "needed only for --sdc (timing); built from source on first use"
+                + (f", which needs {', '.join(missing)}" if missing else ""))
     bender = shutil.which(args.bender_bin)
     row("bender", bender or "not found: needed only for --bender")
 
@@ -561,6 +676,8 @@ def setup(args):
             path = managed_yosys()
         elif item == "sv2v":
             path = managed_sv2v()
+        elif item == "opensta":
+            path = managed_sta()
         else:
             path = managed_liberty(DEFAULT_LIBERTY)
         print(f"{item}: {path}")
@@ -591,12 +708,13 @@ def main():
                              "system: PATH only; managed: pinned versions only (comparable across machines)")
     parser.add_argument("--yosys", help="Yosys executable (overrides --tools)")
     parser.add_argument("--sv2v", help="sv2v executable (overrides --tools)")
-    parser.add_argument("--sta", default="sta")
+    parser.add_argument("--sta", help="OpenSTA executable (overrides --tools)")
     parser.add_argument("--bender-bin", default="bender")
     parser.add_argument("--doctor", action="store_true",
                         help="Report the tools SimpleSynth would use and what is missing, then exit")
-    parser.add_argument("--setup", nargs="*", choices=("yosys", "sv2v", "liberty"),
-                        help="Install the managed tools now (default: all of them), then exit")
+    parser.add_argument("--setup", nargs="*", choices=("yosys", "sv2v", "liberty", "opensta"),
+                        help="Install the managed tools now, then exit (default: yosys, sv2v and liberty; "
+                             "opensta, which is built from source, only when named)")
     args = parser.parse_args()
     if args.doctor or args.setup is not None:
         try:
@@ -690,6 +808,7 @@ def main():
                     match = None
             report["cell_area"] = float(match[1]) if match else None
         if args.sdc:
+            args.sta = resolve_sta(args)
             report["timing"] = time_design(args, output)
         (output / "report.json").write_text(json.dumps(report, indent=2) + "\n")
     except (OSError, ValueError, KeyError) as error:

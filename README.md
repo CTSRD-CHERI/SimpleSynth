@@ -37,11 +37,18 @@ versions, so that reports from different machines are comparable. Area and
 especially logic depth change between Yosys versions, so compare reports made
 with the same tools: `report.json` records which Yosys ran and where from.
 
+OpenSTA, needed only for timing (`--sdc`), has no binary releases. When it is
+not on `PATH`, SimpleSynth builds a pinned version on first use, together with
+pinned Bison, flex, SWIG, Tcl, CUDD and Eigen, so the machine needs only a C
+and C++ compiler, `make` and CMake. The build takes a few minutes and goes into
+the cache; its logs are kept there.
+
 `--doctor` reports the tools SimpleSynth would use, where each comes from, the
 frontend it would choose and what is missing, without installing anything.
 `--setup` installs the managed tools now rather than on first use, for example
-before working offline or in a CI image (`--setup yosys sv2v liberty`, or a
-subset).
+before working offline or in a CI image. With no names it installs Yosys,
+sv2v and the default Liberty library; name `opensta` to build OpenSTA too
+(`--setup yosys sv2v liberty opensta`).
 
 ```sh
 python3 simple_synth.py --doctor

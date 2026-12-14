@@ -193,13 +193,14 @@ endmodule
         self.assertIn(f"sv2v-{simple_synth.SV2V_VERSION}", report["inputs"]["sv2v_path"])
         self.assertEqual(report["flip_flop_bits"], 6)
 
-    @unittest.skipUnless(os.environ.get("SIMPLESYNTH_TEST_LIBERTY")
-                         and os.environ.get("SIMPLESYNTH_TEST_STA"), "OpenSTA and Liberty are optional")
+    @unittest.skipUnless((os.environ.get("SIMPLESYNTH_TEST_LIBERTY") and os.environ.get("SIMPLESYNTH_TEST_STA"))
+                         or os.environ.get("SIMPLESYNTH_TEST_MANAGED"),
+                         "Needs OpenSTA and a Liberty library, or the network to build and fetch them")
     def test_asic_timing_with_clock(self):
-        library = Path(os.environ["SIMPLESYNTH_TEST_LIBERTY"]).resolve()
-        sta = Path(os.environ["SIMPLESYNTH_TEST_STA"]).resolve()
+        library = os.environ.get("SIMPLESYNTH_TEST_LIBERTY") or simple_synth.DEFAULT_LIBERTY
+        sta = ["--sta", os.environ["SIMPLESYNTH_TEST_STA"]] if os.environ.get("SIMPLESYNTH_TEST_STA") else []
         report = self.synth("accumulator", ROOT / "examples" / "accumulator.sv",
-                            "--mode", "asic", "--liberty", library, "--sta", sta,
+                            "--mode", "asic", "--liberty", library, *sta,
                             "--sdc", ROOT / "examples" / "accumulator.sdc")
         self.assertIsInstance(report["timing"]["worst_slack"], float)
         self.assertIn("Startpoint:", (self.work / "synth-out" / "timing.txt").read_text())
